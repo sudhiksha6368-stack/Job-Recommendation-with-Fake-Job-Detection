@@ -1,88 +1,154 @@
 import streamlit as st
 import pandas as pd
+import sqlite3
+import hashlib
+import secrets
+import os
 
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.naive_bayes import MultinomialNB
 from sklearn.pipeline import Pipeline
-from sklearn.model_selection import train_test_split
-from sklearn.metrics import accuracy_score
 
-
-# ========== PAGE SETTINGS ==========
+# ==================================
+# PAGE SETTINGS
+# ==================================
 
 st.set_page_config(
-    page_title="Job Recommendation and Fake Job Detection",
+    page_title="Job Recommendation System",
     page_icon="💼",
     layout="wide"
 )
 
+# ==================================
+# DATABASE
+# ==================================
 
-# ========== LOGIN SYSTEM ==========
+DB_NAME = "job_portal.db"
 
-if "logged_in" not in st.session_state:
-    st.session_state.logged_in = False
+def connect_db():
+    return sqlite3.connect(DB_NAME)
 
-if "role" not in st.session_state:
-    st.session_state.role = ""
+def hash_password(password):
+    salt = secrets.token_hex(16)
+    hashed = hashlib.pbkdf2_hmac(
+        "sha256",
+        password.encode(),
+        salt.encode(),
+        100000
+    ).hex()
+    return salt + "$" + hashed
 
-if not st.session_state.logged_in:
+def verify_password(password, stored):
+    try:
+        salt, old_hash = stored.split("$")
+        new_hash = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode(),
+            salt.encode(),
+            100000
+        ).hex()
+        return secrets.compare_digest(new_hash, old_hash)
+    except ValueError:
+        return False
 
-    st.title("💼 Job Recommendation System")
-    st.subheader("User and Admin Login")
+def create_database():
+    conn = connect_db()
+    cur = conn.cursor()
 
-    role = st.selectbox(
-        "Select Login Type",
-        ["User", "Admin"]
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE,
+            password TEXT,
+            role TEXT
+        )
+    """)
+
+    cur.execute(
+        "SELECT id FROM users WHERE username=?",
+        ("admin",)
     )
 
-    username = st.text_input("Username")
+    if cur.fetchone() is None:
+        cur.execute("""
+            INSERT INTO users(username,password,role)
+            VALUES(?,?,?)
+        """, (
+            "admin",
+            hash_password(st.secrets["ADMIN_PASSWORD"]),
+            "Admin"
+        ))
 
-    password = st.text_input(
-        "Password",
-        type="password"
-    )
+    conn.commit()
+    conn.close()
 
-    if st.button("Login"):
+def register_user(username, password):
+    username = username.strip().lower()
 
-        if role == "User" and username == "user" and password == "user123":
+    if len(username) < 3:
+        return False, "Username must contain at least 3 characters."
 
-            st.session_state.logged_in = True
-            st.session_state.role = "User"
-            st.rerun()
+    if len(password) < 6:
+        return False, "Password must contain at least 6 characters."
 
-        elif role == "Admin" and username == "admin" and password == "admin123":
+    if username == "admin":
+        return False, "This username is reserved."
 
-            st.session_state.logged_in = True
-            st.session_state.role = "Admin"
-            st.rerun()
+    conn = connect_db()
+    cur = conn.cursor()
 
-        else:
-            st.error("Invalid username or password")
+    try:
+        cur.execute("""
+            INSERT INTO users(username,password,role)
+            VALUES(?,?,?)
+        """, (
+            username,
+            hash_password(password),
+            "User"
+        ))
+        conn.commit()
+        return True, "Registration successful!"
 
-    st.stop()
+    except sqlite3.IntegrityError:
+        return False, "Username already exists."
 
+    finally:
+        conn.close()
 
-# ========== LOAD DATASET ==========
+def check_login(username, password):
+    conn = connect_db()
+    cur = conn.cursor()
+
+    cur.execute("""
+        SELECT password,role
+        FROM users
+        WHERE username=?
+    """, (username.strip().lower(),))
+
+    result = cur.fetchone()
+    conn.close()
+
+    if result and verify_password(password, result[0]):
+        return result[1]
+
+    return None
+
+create_database()
+
+# ==================================
+# MACHINE LEARNING MODEL
+# ==================================
 
 @st.cache_resource
 def train_model():
+    filename = "fake_job_postings.csv"
 
-    data = pd.read_csv("fake_job_postings.csv")
+    if not os.path.exists(filename):
+        raise FileNotFoundError(
+            "fake_job_postings.csv not found."
+        )
 
-    required_columns = [
-        "title",
-        "company_profile",
-        "description",
-        "requirements",
-        "benefits",
-        "fraudulent"
-    ]
-
-    for col in required_columns:
-        if col not in data.columns:
-            raise ValueError("Missing dataset column: " + col)
-
-    data = data.dropna(subset=["fraudulent"]).copy()
+    data = pd.read_csv(filename)
 
     text_columns = [
         "title",
@@ -93,150 +159,275 @@ def train_model():
     ]
 
     for col in text_columns:
+        if col not in data.columns:
+            raise ValueError("Missing column: " + col)
+
         data[col] = data[col].fillna("").astype(str)
 
-    data["job_text"] = data[text_columns].agg(" ".join, axis=1)
+    if "fraudulent" not in data.columns:
+        raise ValueError("Missing fraudulent column.")
 
-    X = data["job_text"]
-    y = data["fraudulent"]
+    data["job_text"] = data[text_columns].agg(
+        " ".join, axis=1
+    )
+
+    y = pd.to_numeric(
+        data["fraudulent"], errors="coerce"
+    )
+
+    valid = y.isin([0, 1])
+
+    data = data.loc[valid].copy()
+    y = y[valid].astype(int)
 
     if y.nunique() < 2:
-        raise ValueError("Dataset must contain both genuine and fake job examples.")
+        raise ValueError("Dataset needs fake and genuine jobs.")
 
     model = Pipeline([
-        ("tfidf", TfidfVectorizer(stop_words="english")),
+        ("tfidf", TfidfVectorizer(
+            stop_words="english",
+            max_features=10000
+        )),
         ("classifier", MultinomialNB())
     ])
 
-    model.fit(X, y)
+    model.fit(data["job_text"], y)
 
     return data, model
 
-
-# ========== LOAD MODEL SAFELY ==========
-
 try:
     data, model = train_model()
+    model_error = None
 
 except Exception as e:
-    st.error("Model loading error: " + str(e))
+    data = None
+    model = None
+    model_error = str(e)
+
+# ==================================
+# SESSION STATE
+# ==================================
+
+if "logged_in" not in st.session_state:
+    st.session_state.logged_in = False
+
+if "role" not in st.session_state:
+    st.session_state.role = ""
+
+if "username" not in st.session_state:
+    st.session_state.username = ""
+
+# ==================================
+# LOGIN PAGE
+# ==================================
+
+st.title("💼 Job Recommendation and Fake Job Detection")
+
+if not st.session_state.logged_in:
+
+    menu = st.radio(
+        "Choose an option",
+        ["Login", "Register"],
+        horizontal=True
+    )
+
+    if menu == "Login":
+
+        st.subheader("Login")
+
+        selected_role = st.selectbox(
+            "Select Login Role",
+            ["User", "Admin"]
+        )
+
+        username = st.text_input("Username")
+
+        password = st.text_input(
+            "Password",
+            type="password"
+        )
+
+        if st.button("Login", use_container_width=True):
+
+            role = check_login(username, password)
+
+            if role is None:
+                st.error("Invalid username or password.")
+
+            elif role != selected_role:
+                st.error("Your account does not have this role.")
+
+            else:
+                st.session_state.logged_in = True
+                st.session_state.role = role
+                st.session_state.username = username.strip().lower()
+                st.rerun()
+
+    else:
+
+        st.subheader("New User Registration")
+
+        username = st.text_input("Create Username")
+
+        password = st.text_input(
+            "Create Password",
+            type="password"
+        )
+
+        confirm = st.text_input(
+            "Confirm Password",
+            type="password"
+        )
+
+        if st.button("Register", use_container_width=True):
+
+            if password != confirm:
+                st.error("Passwords do not match.")
+
+            else:
+                success, message = register_user(
+                    username, password
+                )
+
+                if success:
+                    st.success(message)
+                    st.info("Please go to Login.")
+
+                else:
+                    st.error(message)
+
     st.stop()
 
-
-# ========== SIDEBAR ==========
+# ==================================
+# SIDEBAR
+# ==================================
 
 st.sidebar.title("Dashboard")
 
 st.sidebar.write(
-    "Logged in as: " + st.session_state.role
+    "Username: " + st.session_state.username
+)
+
+st.sidebar.write(
+    "Role: " + st.session_state.role
 )
 
 if st.sidebar.button("Logout"):
-
     st.session_state.logged_in = False
     st.session_state.role = ""
+    st.session_state.username = ""
     st.rerun()
 
-
-# ========== ADMIN DASHBOARD ==========
+# ==================================
+# ADMIN DASHBOARD
+# ==================================
 
 if st.session_state.role == "Admin":
 
     st.title("🛡️ Admin Dashboard")
+    st.success("Welcome Admin!")
 
-    st.write("Welcome Admin!")
+    if data is not None:
 
-    col1, col2, col3 = st.columns(3)
+        col1, col2, col3 = st.columns(3)
 
-    col1.metric("Total Jobs", len(data))
+        col1.metric("Total Jobs", len(data))
 
-    col2.metric(
-        "Fake Jobs",
-        int((data["fraudulent"] == 1).sum())
-    )
+        col2.metric(
+            "Fake Jobs",
+            int((data["fraudulent"] == 1).sum())
+        )
 
-    col3.metric(
-        "Genuine Jobs",
-        int((data["fraudulent"] == 0).sum())
-    )
+        col3.metric(
+            "Genuine Jobs",
+            int((data["fraudulent"] == 0).sum())
+        )
 
-    st.subheader("Job Dataset")
+        st.subheader("Job Dataset")
 
-    st.dataframe(data.head(100), use_container_width=True)
+        st.dataframe(
+            data,
+            use_container_width=True
+        )
 
-    st.subheader("Dataset Information")
+        st.success("Machine learning model loaded.")
 
-    st.write("Total records:", len(data))
+    else:
+        st.error(model_error)
 
-    st.write("Model: TF-IDF + Multinomial Naive Bayes")
+# ==================================
+# USER DASHBOARD
+# ==================================
 
-    st.success("ML model trained successfully.")
-
-
-# ========== USER DASHBOARD ==========
-
-else:
+elif st.session_state.role == "User":
 
     st.title("👤 User Dashboard")
 
-    st.write("Welcome to the Job Recommendation System!")
+    st.write(
+        "Welcome to the Job Recommendation System!"
+    )
 
-    menu = st.selectbox(
+    option = st.selectbox(
         "Choose an option",
         [
             "Job Recommendation",
+            "Available Jobs",
             "Fake Job Detection"
         ]
     )
 
-    # ========== JOB RECOMMENDATION ==========
+    # JOB RECOMMENDATION
 
-    if menu == "Job Recommendation":
+    if option == "Job Recommendation":
 
-        st.subheader("Find Your Suitable Jobs")
+        st.subheader("Find Suitable Jobs")
 
         skills = st.text_area(
-            "Enter your skills and interests",
-            placeholder="Example: Python, Machine Learning, Data Science"
+            "Enter your skills",
+            placeholder="Python, Java, SQL, Machine Learning"
         )
 
-        if st.button("Get Job Recommendations"):
+        if st.button("Get Recommendations"):
 
-            if skills.strip():
+            if data is None:
+                st.error(model_error)
 
-                job_scores = data["job_text"].str.lower().apply(
+            elif skills.strip():
+
+                scores = data["job_text"].str.lower().apply(
                     lambda text: sum(
-                        1 for word in skills.lower().split()
-                        if word in text
+                        word in text
+                        for word in skills.lower().split()
                     )
                 )
 
-                results = data.assign(
-                    match_score=job_scores
-                )
+                results = data.copy()
+                results["Match Score"] = scores
+
+                results = results[
+                    results["Match Score"] > 0
+                ]
 
                 results = results.sort_values(
-                    by="match_score",
+                    "Match Score",
                     ascending=False
                 )
 
-                results = results[results["match_score"] > 0]
-
-                if len(results) > 0:
+                if not results.empty:
 
                     st.success("Recommended Jobs")
 
-                    for _, job in results.head(5).iterrows():
+                    for _, job in results.head(10).iterrows():
 
                         st.write("### " + str(job["title"]))
 
                         st.write(
-                            str(job["description"])[:400]
+                            "Company:",
+                            str(job["company_profile"])[:250]
                         )
 
                         st.write(
-                            "Company:",
-                            str(job["company_profile"])[:150]
+                            str(job["description"])[:400]
                         )
 
                         st.divider()
@@ -247,11 +438,37 @@ else:
             else:
                 st.warning("Please enter your skills.")
 
-    # ========== FAKE JOB DETECTION ==========
+    # AVAILABLE JOBS
 
-    elif menu == "Fake Job Detection":
+    elif option == "Available Jobs":
 
-        st.subheader("Check Whether a Job Is Fake or Genuine")
+        st.subheader("Available Jobs")
+
+        if data is not None:
+
+            for _, job in data.head(50).iterrows():
+
+                st.write("### " + str(job["title"]))
+
+                st.write(
+                    "Company:",
+                    str(job["company_profile"])[:200]
+                )
+
+                st.write(
+                    str(job["description"])[:300]
+                )
+
+                st.divider()
+
+        else:
+            st.error(model_error)
+
+    # FAKE JOB DETECTION
+
+    elif option == "Fake Job Detection":
+
+        st.subheader("🔍 Fake Job Detection")
 
         title = st.text_input("Job Title")
 
@@ -265,35 +482,57 @@ else:
 
         if st.button("Check Job"):
 
-            job_text = (
-                title + " " +
-                company + " " +
-                description + " " +
-                requirements + " " +
-                benefits
-            )
-
-            if job_text.strip():
-
-                prediction = model.predict([job_text])[0]
-
-                if str(prediction).strip().lower() in [
-                    "1", "1.0", "true", "yes"
-                ]:
-
-                    st.error("⚠️ Warning: This job may be FAKE.")
-
-                else:
-
-                    st.success("✅ This job is predicted to be GENUINE.")
-
-                st.caption(
-                    "This is an ML prediction, not a guarantee. "
-                    "Always verify the employer independently."
-                )
+            if model is None:
+                st.error(model_error)
 
             else:
-                st.warning("Please enter job information.")
 
+                job_text = " ".join([
+                    title,
+                    company,
+                    description,
+                    requirements,
+                    benefits
+                ])
 
-# ========== END ==========
+                if job_text.strip():
+
+                    prediction = model.predict(
+                        [job_text]
+                    )[0]
+
+                    probabilities = model.predict_proba(
+                        [job_text]
+                    )[0]
+
+                    confidence = max(probabilities) * 100
+
+                    if prediction == 1:
+                        st.error(
+                            "⚠️ WARNING: This job may be FAKE!"
+                        )
+
+                    else:
+                        st.success(
+                            "✅ This job is predicted to be GENUINE."
+                        )
+
+                    st.write(
+                        "Prediction confidence:",
+                        round(confidence, 2),
+                        "%"
+                    )
+
+                    st.caption(
+                        "This is an ML prediction, not a guarantee. "
+                        "Verify the employer independently."
+                    )
+
+                else:
+                    st.warning("Please enter job information.")
+
+else:
+    st.error("Unauthorized role. Please log in again.")
+    st.session_state.logged_in = False
+    st.session_state.role = ""
+    st.rerun()
